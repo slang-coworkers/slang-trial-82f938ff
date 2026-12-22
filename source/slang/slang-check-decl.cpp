@@ -7655,9 +7655,11 @@ bool SemanticsVisitor::trySynthesizeMethodRequirementWitness(
         removeNonStaticLookupItems(baseOverloadedExpr->lookupResult2);
 
         // If no static candidates remain, check if a non-static method can satisfy
-        // this static requirement when the first parameter type matches the conforming
-        // type (i.e. the 'This' type). In that case, we can synthesize a static wrapper
-        // that calls the non-static method on the first argument.
+        // this static requirement when the first parameter type matches the `this`
+        // type of that non-static method (e.g. a requirement parameter of type
+        // `This`, which names the conforming type). In that case, we can
+        // synthesize a static wrapper that calls the non-static method on the
+        // first argument.
         //
         // E.g.:
         //      interface IFoo { static int method(This val, int x); }
@@ -7673,12 +7675,58 @@ bool SemanticsVisitor::trySynthesizeMethodRequirementWitness(
             removeStaticLookupItems(baseOverloadedExpr->lookupResult2);
             if (baseOverloadedExpr->lookupResult2.isValid())
             {
-                nonStaticSatisfiesStatic = true;
-                // Use the first synArg (corresponding to the first parameter
-                // of the static requirement) as the base expression for the
-                // member method call.
-                baseOverloadedExpr->base = synArgs[0];
-                synArgs.removeAt(0);
+                // A non-static method can only satisfy the static requirement through
+                // the synthesized call if the first parameter of the requirement can
+                // serve as the implicit `this` of that method. The lookup was performed
+                // in the conforming type, but the requirement's first parameter may
+                // name any type, so a candidate whose `this` type differs from that
+                // parameter would bind an unrelated value as `this` — a mismatch that
+                // overload resolution cannot catch here, because the lookup result was
+                // not derived from the base expression. Keep only matching candidates.
+                auto getCandidateThisType = [&](LookupResultItem const& item) -> Type*
+                {
+                    DeclRef<Decl> containerDeclRef;
+                    if (auto aliasDeclRef = item.declRef.as<FuncAliasDecl>())
+                    {
+                        // The `this` type of an alias is the one of the function it
+                        // points to, not the one of the container the alias lives in.
+                        auto targetDeclRef = substituteDeclRef(
+                            SubstitutionSet(aliasDeclRef),
+                            m_astBuilder,
+                            aliasDeclRef.getDecl()->targetDeclRef);
+                        if (!targetDeclRef)
+                            return nullptr;
+                        containerDeclRef = getParentDeclRef(targetDeclRef);
+                    }
+                    else
+                    {
+                        containerDeclRef = getParentDeclRef(item.declRef);
+                    }
+                    if (!containerDeclRef)
+                        return nullptr;
+                    return calcThisType(containerDeclRef);
+                };
+                List<LookupResultItem> matchingItems;
+                for (auto item : baseOverloadedExpr->lookupResult2)
+                {
+                    auto candidateThisType = getCandidateThisType(item);
+                    if (candidateThisType && synArgs[0]->type.type &&
+                        synArgs[0]->type.type->equals(candidateThisType))
+                    {
+                        matchingItems.add(item);
+                    }
+                }
+                if (matchingItems.getCount() > 0)
+                {
+                    baseOverloadedExpr->lookupResult2.items = matchingItems;
+                    baseOverloadedExpr->lookupResult2.item = matchingItems[0];
+                    nonStaticSatisfiesStatic = true;
+                    // Use the first synArg (corresponding to the first parameter
+                    // of the static requirement) as the base expression for the
+                    // member method call.
+                    baseOverloadedExpr->base = synArgs[0];
+                    synArgs.removeAt(0);
+                }
             }
         }
     }
